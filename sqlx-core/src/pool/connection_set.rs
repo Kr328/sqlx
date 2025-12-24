@@ -1,13 +1,13 @@
 use crate::ext::future::race;
 use crate::rt;
 use crate::sync::{AsyncMutex, AsyncMutexGuardArc};
-use event_listener::{listener, Event, IntoNotification};
+use event_listener::{listener, Event, EventListener, IntoNotification};
 use futures_core::Stream;
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, StreamExt};
 use std::cmp;
 use std::future::Future;
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, RangeInclusive, RangeToInclusive};
 use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -24,7 +24,7 @@ pub struct ConnectedSlot<C>(SlotGuard<C>);
 pub struct DisconnectedSlot<C>(SlotGuard<C>);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum AcquirePreference {
+enum AcquirePreference {
     Connected,
     Disconnected,
     Either,
@@ -34,6 +34,8 @@ struct Global {
     unlock_event: Event<usize>,
     disconnect_event: Event<usize>,
     num_connected: AtomicUsize,
+    min_connections: usize,
+    min_connections_event: Event<()>,
 }
 
 struct SlotGuard<C> {
@@ -57,17 +59,19 @@ struct Slot<C> {
 }
 
 impl<C> ConnectionSet<C> {
-    pub fn new(size: usize) -> Self {
+    pub fn new(size: RangeInclusive<usize>) -> Self {
         let global = Arc::new(Global {
             unlock_event: Event::with_tag(),
             disconnect_event: Event::with_tag(),
             num_connected: AtomicUsize::new(0),
+            min_connections: *size.start(),
+            min_connections_event: Event::with_tag(),
         });
 
         ConnectionSet {
             // `vec![<expr>; size].into()` clones `<expr>` instead of repeating it,
             // which is *no bueno* when wrapping something in `Arc`
-            slots: (0..size)
+            slots: (0..*size.end())
                 .map(|index| {
                     Arc::new(Slot {
                         global: global.clone(),
@@ -87,12 +91,13 @@ impl<C> ConnectionSet<C> {
 
     #[inline(always)]
     pub fn num_connected(&self) -> usize {
-        self.global.num_connected.load(Ordering::Relaxed)
+        self.global.num_connected()
     }
 
     pub fn count_idle(&self) -> usize {
         self.slots.iter().filter(|slot| slot.is_locked()).count()
     }
+
     pub async fn acquire_connected(&self) -> ConnectedSlot<C> {
         self.acquire_inner(AcquirePreference::Connected)
             .await
@@ -106,11 +111,10 @@ impl<C> ConnectionSet<C> {
     }
 
     /// Attempt to acquire the connection associated with the current thread.
-    pub async fn acquire_any(
-        &self,
-        pref: AcquirePreference,
-    ) -> Result<ConnectedSlot<C>, DisconnectedSlot<C>> {
-        self.acquire_inner(pref).await.try_connected()
+    pub async fn acquire_any(&self) -> Result<ConnectedSlot<C>, DisconnectedSlot<C>> {
+        self.acquire_inner(AcquirePreference::Either)
+            .await
+            .try_connected()
     }
 
     async fn acquire_inner(&self, pref: AcquirePreference) -> SlotGuard<C> {
@@ -181,21 +185,44 @@ impl<C> ConnectionSet<C> {
     }
 
     pub fn try_acquire_connected(&self) -> Option<ConnectedSlot<C>> {
+        Some(
+            self.try_acquire(AcquirePreference::Connected)?
+                .assert_connected(),
+        )
+    }
+
+    pub fn try_acquire_disconnected(&self) -> Option<DisconnectedSlot<C>> {
+        Some(
+            self.try_acquire(AcquirePreference::Disconnected)?
+                .assert_disconnected(),
+        )
+    }
+
+    fn try_acquire(&self, pref: AcquirePreference) -> Option<SlotGuard<C>> {
         let mut search_slot = current_thread_id() % self.slots.len();
 
         for _ in 0..self.slots.len() {
-            if self.slots[search_slot].is_connected() {
-                if let Some(locked) = self.slots[search_slot].try_lock() {
-                    if locked.is_connected() {
-                        return Some(locked.assert_connected());
-                    }
-                }
+            if let Some(locked) = self.slots[search_slot].try_acquire(pref) {
+                return Some(locked);
             }
 
             search_slot = self.next_slot(search_slot);
         }
 
         None
+    }
+
+    pub fn min_connections_listener(&self) -> EventListener {
+        self.global.min_connections_event.listen()
+    }
+
+    pub fn iter_idle(&self) -> impl Iterator<Item = ConnectedSlot<C>> + '_ {
+        self.slots.iter().filter_map(|slot| {
+            Some(
+                slot.try_acquire(AcquirePreference::Connected)?
+                    .assert_connected(),
+            )
+        })
     }
 
     pub async fn drain(&self, ref close: impl AsyncFn(ConnectedSlot<C>) -> DisconnectedSlot<C>) {
@@ -297,6 +324,18 @@ impl<C> Slot<C> {
             listener!(event => listener);
             listener.await;
         }
+    }
+
+    fn try_acquire(self: &Arc<Self>, pref: AcquirePreference) -> Option<SlotGuard<C>> {
+        if self.matches_pref(pref) {
+            let locked = self.try_lock()?;
+
+            if locked.matches_pref(pref) {
+                return Some(locked);
+            }
+        }
+
+        None
     }
 
     async fn lock(self: &Arc<Self>) -> SlotGuard<C> {
@@ -428,17 +467,27 @@ impl<C> Drop for SlotGuard<C> {
             return;
         }
 
-        let event = if connected {
-            &self.slot.unlock_event
-        } else {
-            &self.slot.disconnect_event
-        };
+        if connected {
+            self.slot.unlock_event.notify(1);
+            return;
+        }
 
-        event.notify(1);
+        if self.slot.disconnect_event.notify(1) != 0 {
+            return;
+        }
+
+        if self.slot.global.num_connected() < self.slot.global.min_connections {
+            self.slot.global.min_connections_event.notify(1);
+        }
     }
 }
 
 impl Global {
+    #[inline(always)]
+    fn num_connected(&self) -> usize {
+        self.num_connected.load(Ordering::Relaxed)
+    }
+
     async fn listen(&self, pref: AcquirePreference) -> usize {
         match pref {
             AcquirePreference::Either => race(self.listen_unlocked(), self.listen_disconnected())

@@ -62,19 +62,13 @@ pub async fn timeout_at<F: Future>(deadline: Instant, f: F) -> Result<F::Output,
             .map_err(|_| TimeoutError);
     }
 
-    #[cfg(feature = "_rt-async-std")]
-    {
-        let Some(duration) = deadline.checked_duration_since(Instant::now()) else {
-            return Err(TimeoutError);
-        };
-
-        async_std::future::timeout(duration, f)
-            .await
-            .map_err(|_| TimeoutError)
+    cfg_if! {
+        if #[cfg(feature = "_rt-async-io")] {
+            rt_async_io::timeout_at(deadline, f).await
+        } else {
+            missing_rt((deadline, f))
+        }
     }
-
-    #[cfg(not(feature = "_rt-async-std"))]
-    missing_rt((deadline, f))
 }
 
 pub async fn sleep(duration: Duration) {
@@ -132,6 +126,7 @@ pin_project! {
         Tokio {
             #[pin]
             sleep: tokio::time::Sleep,
+            period: Duration,
         },
     }
 }
@@ -255,6 +250,29 @@ where
             JoinHandle::AsyncStd(async_std::task::spawn(fut))
         } else {
             missing_rt(fut)
+        }
+    }
+}
+
+pub fn try_spawn<F>(fut: F) -> Option<JoinHandle<F::Output>>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    #[cfg(feature = "_rt-tokio")]
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        return Some(JoinHandle::Tokio(handle.spawn(fut)));
+    }
+
+    cfg_if! {
+        if #[cfg(feature = "_rt-async-global-executor")] {
+            Some(JoinHandle::AsyncTask(Some(async_global_executor::spawn(fut))))
+        } else if #[cfg(feature = "_rt-smol")] {
+            Some(JoinHandle::AsyncTask(Some(smol::spawn(fut))))
+        } else if #[cfg(feature = "_rt-async-std")] {
+            Some(JoinHandle::AsyncStd(async_std::task::spawn(fut)))
+        } else {
+            None
         }
     }
 }
