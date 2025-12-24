@@ -146,6 +146,10 @@ impl<DB: Database> PoolConnection<DB> {
                 return;
             };
 
+            let Some(pool) = Weak::upgrade(&conn.pool) else {
+                return;
+            };
+
             rt::timeout(RETURN_TO_POOL_TIMEOUT, return_to_pool(conn, &pool))
                 .await
                 // Dropping of the `slot` will check if the connection must be re-established
@@ -194,7 +198,7 @@ impl<DB: Database> Drop for PoolConnection<DB> {
         }
 
         // We still need to spawn a task to maintain `min_connections`.
-        if self.conn.is_some() || self.pool.options.min_connections > 0 {
+        if self.conn.is_some() {
             crate::rt::spawn(self.return_to_pool());
         }
     }

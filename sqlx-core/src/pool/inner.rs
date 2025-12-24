@@ -106,7 +106,7 @@ impl<DB: Database> PoolInner<DB> {
             return None;
         }
 
-        self.sharded.try_acquire_connected()
+        self.connections.try_acquire_connected()
     }
 
     pub(super) async fn acquire(self: &Arc<Self>) -> Result<PoolConnection<DB>, Error> {

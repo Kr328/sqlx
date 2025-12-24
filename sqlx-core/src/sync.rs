@@ -7,11 +7,15 @@
 use std::sync::Arc;
 #[cfg(feature = "_rt-tokio")]
 pub use tokio::sync::{
-    Mutex as AsyncMutex,
-    MutexGuard as AsyncMutexGuard, OwnedMutexGuard as AsyncMutexGuardArc, RwLock as AsyncRwLock};
+    Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, OwnedMutexGuard as AsyncMutexGuardArc,
+    RwLock as AsyncRwLock,
+};
 
 #[cfg(all(feature = "_rt-async-lock", not(feature = "_rt-tokio")))]
-pub use async_lock::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, MutexGuardArc as AsyncMutexGuardArc, RwLock as AsyncRwLock};
+pub use async_lock::{
+    Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, MutexGuardArc as AsyncMutexGuardArc,
+    RwLock as AsyncRwLock,
+};
 
 pub async fn lock_arc<T>(mutex: &Arc<AsyncMutex<T>>) -> AsyncMutexGuardArc<T> {
     #[cfg(feature = "_rt-tokio")]
@@ -19,6 +23,17 @@ pub async fn lock_arc<T>(mutex: &Arc<AsyncMutex<T>>) -> AsyncMutexGuardArc<T> {
 
     #[cfg(all(feature = "_rt-async-lock", not(feature = "_rt-tokio")))]
     return mutex.lock_arc().await;
+
+    #[cfg(not(any(feature = "_rt-async-lock", feature = "_rt-tokio")))]
+    return crate::rt::missing_rt(mutex);
+}
+
+pub fn try_lock_arc<T>(mutex: &Arc<AsyncMutex<T>>) -> Option<AsyncMutexGuardArc<T>> {
+    #[cfg(feature = "_rt-tokio")]
+    return mutex.clone().try_lock_owned().ok();
+
+    #[cfg(all(feature = "_rt-async-lock", not(feature = "_rt-tokio")))]
+    return mutex.try_lock_arc();
 
     #[cfg(not(any(feature = "_rt-async-lock", feature = "_rt-tokio")))]
     return crate::rt::missing_rt(mutex);
@@ -44,7 +59,7 @@ mod noop {
     }
 
     pub struct AsyncMutexGuardArc<T> {
-        inner: Arc<AsyncMutex<T>>
+        inner: Arc<AsyncMutex<T>>,
     }
 
     impl<T> AsyncMutex<T> {

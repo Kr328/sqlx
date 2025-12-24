@@ -53,6 +53,7 @@ struct Slot<C> {
     disconnect_event: Event,
     connected: AtomicBool,
     locked: AtomicBool,
+    leaked: AtomicBool,
 }
 
 impl<C> ConnectionSet<C> {
@@ -76,6 +77,7 @@ impl<C> ConnectionSet<C> {
                         disconnect_event: Event::with_tag(),
                         connected: AtomicBool::new(false),
                         locked: AtomicBool::new(false),
+                        leaked: AtomicBool::new(false),
                     })
                 })
                 .collect(),
@@ -91,7 +93,6 @@ impl<C> ConnectionSet<C> {
     pub fn count_idle(&self) -> usize {
         self.slots.iter().filter(|slot| slot.is_locked()).count()
     }
-
     pub async fn acquire_connected(&self) -> ConnectedSlot<C> {
         self.acquire_inner(AcquirePreference::Connected)
             .await
@@ -113,8 +114,6 @@ impl<C> ConnectionSet<C> {
     }
 
     async fn acquire_inner(&self, pref: AcquirePreference) -> SlotGuard<C> {
-        const LARGE_PRIME: usize = 547;
-
         /// Smallest time-step supported by [`tokio::time::sleep()`].
         ///
         /// `async-io` doesn't document a minimum time-step, instead deferring to the platform.
@@ -135,9 +134,7 @@ impl<C> ConnectionSet<C> {
 
         let mut listen_global = pin!(self.global.listen(pref));
 
-        // By adding a large number that is coprime to `slots.len()` before taking the modulo,
-        // we can visit each slot in a pseudo-random order.
-        let mut next_slot = (preferred_slot + LARGE_PRIME) % self.slots.len();
+        let mut search_slot = self.next_slot(preferred_slot);
 
         std::future::poll_fn(|cx| loop {
             if let Poll::Ready(locked) = acquire_preferred.as_mut().poll(cx) {
@@ -151,11 +148,11 @@ impl<C> ConnectionSet<C> {
             {
                 intervals_elapsed = intervals_elapsed.saturating_add(1);
 
-                if next_slot != preferred_slot && self.slots[next_slot].matches_pref(pref) {
-                    search_slots.push(self.slots[next_slot].lock());
+                if search_slot != preferred_slot && self.slots[search_slot].matches_pref(pref) {
+                    search_slots.push(self.slots[search_slot].lock());
                 }
 
-                next_slot = (next_slot + LARGE_PRIME) % self.slots.len();
+                search_slot = self.next_slot(search_slot);
             }
 
             if let Poll::Ready(Some(locked)) = Pin::new(&mut search_slots).poll_next(cx) {
@@ -183,6 +180,24 @@ impl<C> ConnectionSet<C> {
         .await
     }
 
+    pub fn try_acquire_connected(&self) -> Option<ConnectedSlot<C>> {
+        let mut search_slot = current_thread_id() % self.slots.len();
+
+        for _ in 0..self.slots.len() {
+            if self.slots[search_slot].is_connected() {
+                if let Some(locked) = self.slots[search_slot].try_lock() {
+                    if locked.is_connected() {
+                        return Some(locked.assert_connected());
+                    }
+                }
+            }
+
+            search_slot = self.next_slot(search_slot);
+        }
+
+        None
+    }
+
     pub async fn drain(&self, ref close: impl AsyncFn(ConnectedSlot<C>) -> DisconnectedSlot<C>) {
         let mut closing = FuturesUnordered::new();
 
@@ -207,6 +222,16 @@ impl<C> ConnectionSet<C> {
 
         while closing.next().await.is_some() {}
     }
+
+    #[inline(always)]
+    fn next_slot(&self, slot: usize) -> usize {
+        // By adding a number that is coprime to `slots.len()` before taking the modulo,
+        // we can visit each slot in a pseudo-random order, spreading the demand evenly.
+        //
+        // Interestingly, this pattern returns to the original slot after `slots.len()` iterations,
+        // because of congruence: https://en.wikipedia.org/wiki/Modular_arithmetic#Congruence
+        (slot + 547) % self.slots.len()
+    }
 }
 
 impl AcquirePreference {
@@ -219,7 +244,7 @@ impl AcquirePreference {
 impl<C> Slot<C> {
     #[inline(always)]
     fn matches_pref(&self, pref: AcquirePreference) -> bool {
-        self.is_connected() == pref.wants_connected()
+        !self.is_leaked() && self.is_connected() == pref.wants_connected()
     }
 
     #[inline(always)]
@@ -230,6 +255,11 @@ impl<C> Slot<C> {
     #[inline(always)]
     fn is_locked(&self) -> bool {
         self.locked.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    fn is_leaked(&self) -> bool {
+        self.leaked.load(Ordering::Relaxed)
     }
 
     #[inline(always)]
@@ -279,6 +309,17 @@ impl<C> Slot<C> {
             locked: Some(locked),
         }
     }
+
+    fn try_lock(self: &Arc<Self>) -> Option<SlotGuard<C>> {
+        let locked = crate::sync::try_lock_arc(&self.connection)?;
+
+        self.locked.store(true, Ordering::Relaxed);
+
+        Some(SlotGuard {
+            slot: self.clone(),
+            locked: Some(locked),
+        })
+    }
 }
 
 impl<C> SlotGuard<C> {
@@ -294,7 +335,7 @@ impl<C> SlotGuard<C> {
 
     #[inline(always)]
     fn matches_pref(&self, pref: AcquirePreference) -> bool {
-        self.is_connected() == pref.wants_connected()
+        !self.slot.is_leaked() && self.is_connected() == pref.wants_connected()
     }
 
     #[inline(always)]
@@ -364,6 +405,10 @@ impl<C> DisconnectedSlot<C> {
     pub fn put(mut self, conn: C) -> ConnectedSlot<C> {
         *self.0.get_mut() = Some(conn);
         ConnectedSlot(self.0)
+    }
+
+    pub fn leak(self) {
+        self.0.slot.leaked.store(true, Ordering::Release);
     }
 }
 

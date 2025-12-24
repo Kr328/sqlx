@@ -370,6 +370,12 @@ impl<DB: Database> Pool<DB> {
     ///
     /// Returns `None` immediately if there are no idle connections available in the pool
     /// or there are tasks waiting for a connection which have yet to wake.
+    ///
+    /// # Note: Bypasses `before_acquire`
+    /// Since this function is not `async`, it cannot await the future returned by
+    /// [`before_acquire`][PoolOptions::before_acquire] without blocking.
+    ///
+    /// Instead, it simply returns the connection immediately.
     pub fn try_acquire(&self) -> Option<PoolConnection<DB>> {
         self.0
             .try_acquire()
